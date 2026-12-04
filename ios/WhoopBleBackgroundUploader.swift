@@ -29,7 +29,6 @@ final class WhoopBleBackgroundUploader: NSObject {
     private var rerun = false
     private var wantsPartial = false
     private var wantsActiveRefresh = false
-    private var wantsIndexing = false
     private var completionHandler: (() -> Void)?
     private var finishedEventsPending = false
     private var lastError: String?
@@ -41,7 +40,6 @@ final class WhoopBleBackgroundUploader: NSObject {
     private var authRetriedEpoch: [String: Int] = [:]
     private var lastCaptureSchedule: Date?
     private var reservationWriteSummary = WhoopReservationWriteSummary()
-    private let skipStartupInboxIndexing: Bool
     private let createdAt = Date()
 
     init(store: WhoopBleSampleStore, directory: URL, transport: WhoopUploadTransport,
@@ -50,9 +48,7 @@ final class WhoopBleBackgroundUploader: NSObject {
          removeBodyFile: @escaping (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) },
          now: @escaping () -> Date = Date.init,
          monotonicNow: @escaping () -> ContinuousClock.Instant = { .now },
-         skipStartupInboxIndexing: Bool = false,
          writeIntervalBegin: WhoopQueueWriteBegin? = nil) throws {
-        self.skipStartupInboxIndexing = skipStartupInboxIndexing
         self.store = store; self.directory = directory; self.transport = transport; self.reportError = reportError
         self.reportUploadOutcome = reportUploadOutcome
         self.removeBodyFile = removeBodyFile
@@ -79,7 +75,7 @@ final class WhoopBleBackgroundUploader: NSObject {
             }
         }
         // Reattach the session before React is mounted. No token is needed to acknowledge old tasks.
-        queue.async { self.schedule(partial: false, index: !self.skipStartupInboxIndexing) }
+        queue.async { self.schedule(partial: false) }
     }
 
     func configure(userId: String, serverURL: String, token: String, headers: [String: String]) throws {
@@ -110,10 +106,11 @@ final class WhoopBleBackgroundUploader: NSObject {
             }
             try store.configure(binding)
             if bindingChanged { lastUploadOutcome = nil }
+            metrics.acceptsUploadTiming = true
             tokenEpoch += 1
             self.token = token; self.headers = headers
             blocked.removeAll(); retryAfter.removeAll(); lastError = nil
-            schedule(partial: true, refreshActive: true, index: true)
+            schedule(partial: true, refreshActive: true)
         }
     }
 
@@ -128,7 +125,7 @@ final class WhoopBleBackgroundUploader: NSObject {
             // Capture stays synchronous/durable; only scheduling work is coalesced.
             if lastCaptureSchedule.map({ now().timeIntervalSince($0) >= 5 }) ?? true {
                 lastCaptureSchedule = now()
-                schedule(partial: false, index: true)
+                schedule(partial: false)
             }
         }
     }
@@ -146,7 +143,7 @@ final class WhoopBleBackgroundUploader: NSObject {
             // Validate storage synchronously so callers receive storage failures.
             _ = try store.generation
             retryAfter.removeAll()
-            schedule(partial: true, index: true)
+            schedule(partial: true)
         }
     }
 
@@ -174,7 +171,6 @@ final class WhoopBleBackgroundUploader: NSObject {
         firstArrival.removeAll()
         lastSubmission.removeAll()
         lastCaptureSchedule = nil
-        wantsIndexing = false
         // Invalidate persisted completion identity even if file cleanup fails.
         onStage(WhoopCleanupStage("uploader_store_purge"))
         try store.purge(onStage: onStage)
@@ -205,6 +201,7 @@ final class WhoopBleBackgroundUploader: NSObject {
             result["reservationWriteSummary"] = reservationWriteSummary.asDictionary
             result["lastUploadError"] = lastError.map { $0 as Any } ?? NSNull()
             result["lastUploadOutcome"] = lastUploadOutcome?.sentryData ?? NSNull()
+            result["longestImuUploadTiming"] = metrics.longestImuUploadTiming?.sentryData
             return result
         }
     }
@@ -231,10 +228,9 @@ final class WhoopBleBackgroundUploader: NSObject {
         }
     }
 
-    private func schedule(partial: Bool, refreshActive: Bool = false, index: Bool = false) {
+    private func schedule(partial: Bool, refreshActive: Bool = false) {
         wantsPartial = wantsPartial || partial
         wantsActiveRefresh = wantsActiveRefresh || refreshActive
-        wantsIndexing = wantsIndexing || index
         if reconciling { rerun = true; return }
         reconciling = true
         transport.allTasks { [weak self] identities in
@@ -243,20 +239,9 @@ final class WhoopBleBackgroundUploader: NSObject {
                 self.active = identities
                 let partial = self.wantsPartial
                 let refreshActive = self.wantsActiveRefresh
-                let index = self.wantsIndexing
                 self.wantsPartial = false
                 self.wantsActiveRefresh = false
-                self.wantsIndexing = false
                 do {
-                    // Indexing is requested by startup/configure/flush and the
-                    // coalesced capture trigger, never by an ACK-only callback.
-                    if index {
-                        do {
-                            _ = try measureWhoopQueueWrite(.drainInbox, begin: self.writeIntervalBegin) {
-                                try self.store.drainInbox()
-                            }
-                        } catch { self.record(error) }
-                    }
                     let known = Set(try self.store.pendingBatches().map(self.identity))
                     self.metrics.retainReservations(known)
                     for identity in identities where !known.contains(identity) {
@@ -286,11 +271,11 @@ final class WhoopBleBackgroundUploader: NSObject {
                 guard !blocked.contains(stream), retryAfter[stream].map({ $0 <= now() }) ?? true else { continue }
                 if let batch = pending.first(where: { $0.stream == stream }),
                    active.contains(identity(batch)), !refreshActive { continue }
-                let count = try store.queuedCount(stream: stream, limit: stream.batchLimit, includeInbox: false)
+                let count = try store.queuedCount(stream: stream, limit: stream.batchLimit)
                 let since = lastSubmission[stream] ?? firstArrival[stream] ?? now()
                 guard count >= stream.batchLimit || partial || now().timeIntervalSince(since) >= 30 else { continue }
                 guard let batch = try measureWhoopQueueWrite(.reserveBatch, begin: writeIntervalBegin, {
-                    try store.reserve(stream: stream, includeInbox: false, reportWrites: recordReservationWrites)
+                    try store.reserve(stream: stream, reportWrites: recordReservationWrites)
                 }) else { continue }
                 let identity = identity(batch)
                 guard !active.contains(identity) || refreshActive else { continue }
@@ -349,6 +334,7 @@ final class WhoopBleBackgroundUploader: NSObject {
             outcome = WhoopUploadOutcome.received(
                 identity: identity, batch: batch, response: response, context: context,
                 occurredAt: Self.iso(now()))
+            if batch.stream == .imu, metrics.acceptsUploadTiming { outcome?.timing = context.timing }
             metrics.recordConnectionLoss(outcome, stream: batch.stream)
             guard try validateResponse(
                 batch: batch, response: response, context: context,
@@ -409,6 +395,7 @@ final class WhoopBleBackgroundUploader: NSObject {
 private extension WhoopBleBackgroundUploader {
     func reportOutcome(_ outcome: WhoopUploadOutcome) {
         lastUploadOutcome = outcome
+        metrics.recordUploadTiming(outcome)
         reportUploadOutcome(outcome)
     }
 
