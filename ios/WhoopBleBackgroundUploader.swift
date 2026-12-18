@@ -385,13 +385,10 @@ final class WhoopBleBackgroundUploader: NSObject {
     }
 
     private func record(_ error: Error, outcome: WhoopUploadOutcome? = nil, reportToSentry: Bool = true) {
-        lastError = error.localizedDescription
-        guard reportToSentry else { return }
-        if let outcome {
-            reportError(WhoopUploadTelemetry.adding(outcome.sentryData, to: error))
-        } else {
-            reportError(error)
-        }
+        let reportedError: Error = outcome.map { WhoopUploadTelemetry.adding($0.sentryData, to: error) } ?? error
+        lastError = WhoopUploadOutcome.isSecureConnectionFailure(error as NSError)
+            ? reportedError.localizedDescription : error.localizedDescription
+        if reportToSentry { reportError(reportedError) }
     }
     private func identity(_ batch: WhoopStoredBatch) -> String { batch.generation + "." + batch.id }
     private func removeBodies() throws {
@@ -441,6 +438,8 @@ private extension WhoopBleBackgroundUploader {
         outcome?.responseOriginValidated = true
         guard response.status == 200 else {
             outcome?.stage = "http_status_rejected"
+            outcome?.conflictEvidence = response.classifyConflictEvidence(
+                expectedRoute: batch.stream.route, cloudflareMarker: context.cloudflareMarker)
             if context.sentGzip, !context.acceptsGzip, response.status == 400 || response.status == 415 {
                 // The server may have rolled back since it last offered gzip.
                 gzipSupport[batch.stream] = false

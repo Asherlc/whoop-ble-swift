@@ -709,9 +709,11 @@ acknowledgment parses completely, both identifiers match the reserved batch,
 and `inserted` equals the reserved sample count. Acceptance retires the
 reservation through the existing transaction. The uploader keeps diagnostics
 for lost connections (`-1005`) and offline transfers (`-1009`) without sending
-Sentry errors. Only pending batches retry. Only a matching complete sensor
-receipt under `-1005` can retire the reservation. Unexpected transport
-errors and cleanup failures still report.
+Sentry errors. Upload timeouts (`NSURLErrorTimedOut`) increment
+`whoop.upload.timeout` and likewise send no Sentry error. Only pending
+batches retry. Only a matching complete sensor receipt under `-1005` can
+retire the reservation. Unexpected transport errors and cleanup failures
+still report.
 A missing, malformed, mismatched, or wrong-origin/path/status/stream receipt
 leaves the reservation pending. A different transport error or a missing
 response body also leaves the reservation pending. Clean success without a
@@ -864,6 +866,22 @@ origin response times, Ray ID, and publication events before attributing a
 stall to DNS, connection establishment, TLS, or the server. The client phases
 alone cannot make that attribution.
 
+For `NSURLErrorDomain` / `NSURLErrorSecureConnectionFailed`, inspect the
+bounded `secureConnectionPhase` and `secureConnectionErrorCategory` labels.
+The phase is the last milestone reported by the final URLSession transaction.
+`missing_transaction` means transaction metrics were unavailable, while
+`no_phase` means metrics existed without any observed milestone. The
+`closed_without_notify` category means the immediate CFNetwork error carried
+the SSL stream domain and `errSSLClosedNoNotify` code. Other categories remain
+coarse labels and do not identify the cause. In the attempt log, filter the
+native error with `tags[transportErrorCode,number]:-1200`. Compare the matching
+attempt with origin timing and recovery/retirement evidence. The native report
+removes the original user info for this error before reporting it.
+
+Apple documents [URLSession task metrics](https://developer.apple.com/documentation/foundation/urlsessiontaskmetrics)
+and [transaction metrics](https://developer.apple.com/documentation/foundation/urlsessiontasktransactionmetrics).
+See Apple's [secure connection failed error](https://developer.apple.com/documentation/foundation/urlerror/secureconnectionfailed).
+
 When Cloudflare request logs are available, use the Ray ID recorded at the
 origin to look up the edge and origin response statuses. The origin can only
 record requests that reach it. Traefik access logs cover server errors.
@@ -935,6 +953,32 @@ on a sent 401 with an upload attempt ID
 Only builds emitting these events produce them. Missing events for an
 earlier incident that predates this telemetry are inconclusive: they cannot
 attribute that incident or establish its batches' final disposition.
+
+#### Diagnosing validated HTTP 409 upload rejections
+
+A validated HTTP 409 outcome carries one finite `conflictEvidence` value in
+the existing Sentry upload outcome and attempt log.
+
+| Value | Interpretation |
+| --- | --- |
+| `cloudflare_dns_1001` | Paired Cloudflare error markers with a nonblank `cf-error-origin` and `cf-error-type` exactly `1001`. |
+| `cloudflare_error` | Paired nonblank Cloudflare error markers with another type. |
+| `trpc_conflict` | An exact bounded tRPC conflict envelope (`code` `CONFLICT`, integer `httpStatus` 409, bare `path` matching the submitted route) on the exact request URL, with no Cloudflare marker. |
+| `unknown` | Signals were missing, partial, blank, conflicting, or malformed. |
+
+Cloudflare documents these error headers and HTTP 409 responses in
+[Cloudflare error headers](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-error-headers/)
+and [Error 409](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/4xx-client-error/error-409/).
+The bounded classification is implemented in
+[WhoopUploadResponse.swift](../packages/mobile/modules/whoop-ble/ios/WhoopUploadResponse.swift).
+Read `conflictEvidence` beside `stage=http_status_rejected`, `statusCode`,
+`responseOriginValidated`, the outbox state, and the blocked stream. For
+`trpc_conflict`, check the existing origin `upload_response` for a matching
+409 to corroborate the tRPC conflict. For `cloudflare_dns_1001`,
+investigate DNS. Use the label as a clue. It cannot explain earlier
+incidents. An oversized transport error omits the field. No raw header
+values, response bodies, or URLs are stored. The reservation stays pending
+and delivery behavior is unchanged.
 
 ### Verify six-axis motion on fresh recordings
 
